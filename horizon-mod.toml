@@ -1,14 +1,31 @@
 id = "dimstorage"
 name = "DimStorage"
-version = "0.2.5"
+version = "0.2.25"
 description = """A port of DimStorage for Horizon: the dimensional chest and the dimensional tank.
 Every chest on the same public frequency (default public / 1) shows the same 54 slots in any
 dimension, opened through the vanilla 9x6 menu, and every tank on a channel holds the same 16,000 mB
 of fluid, filled and drained with buckets; both stores are world-global and persisted in
 <world>/dimstorage/. A channel the world cannot create (a new frequency at the store's channel cap)
-is refused before a bucket moves. /dimstorage channel|info|put|take are the headless fallbacks for
-the deferred frequency screen. The tablet, the owner/lock/frequency screen, the custom renderer, the
-tank's screen and comparator and the remaining cosmetics are not ported yet."""
+is refused before a bucket moves, and a tank drives a vanilla comparator beside it at one strength
+per bucket. A tank placed into water is waterlogged, as upstream's waterloggable block is, and an
+empty bucket takes that water before the tank's own channel.
+/dimstorage channel|own|info|put|take are the headless fallbacks for
+the deferred frequency screen: a channel change keeps the frequency's owner, and
+`own` makes the executing player the owner; another player's frequency refuses the
+bucket click on a tank, the chest's put/take, the info readout and the block break
+(creative excepted, as upstream). A bound dimensional tablet opens its
+channel's 54 slots from anywhere, its remote menu commits clicks to the shared store,
+and it collects the items its allow-list config allows into the channel
+(config/dimstorage-server.toml, upstream's default list when the file is missing or
+the key absent, and a changed file is re-read; `/dimstorage add` and `/dimstorage remove`
+edit that list in game from the item in the main hand, and `/dimstorage list` and
+`/dimstorage removeAll` show or empty it, upstream's DimCommands; `/dimtablet` is the same
+command family as `/dimstorage`, upstream's own root). The tank's own screen
+carries the owner, lock and auto-eject buttons (upstream's FrequencyScreen
+widgets): a press toggles the same state `/dimstorage own|lock|eject` set, and
+a locked tank refuses every bucket transfer until it is unlocked again; the
+frequency text field, the custom renderers and the remaining cosmetics are not
+ported yet."""
 authors = ["Edivad99", "AdLf0208"]
 # The original's licence: AGPL-3.0-only (Edivad99/DimStorage); its text and the provenance notice
 # travel inside the package as LICENSE / LICENSE-NOTICE.md.
@@ -24,5 +41,5 @@ capabilities = ["registries"]
 
 [native]
 game = "26.3"
-horizon = "0a875da91dbb0fdcb7ba8c42c11341aa229af51a"
+horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

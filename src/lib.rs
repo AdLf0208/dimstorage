@@ -30,9 +30,9 @@ pub mod runtime;
 pub mod support;
 
 use mod_api::{
-    self, ExplosionDetonateEvent, Flow, Hooks, RegisterCommandsEvent, Registrar,
-    RegistrationContext, RunModCommandEvent, ServerHost, ServerStoppingEvent, ServerTickEvent,
-    WorldLifecycleEvent,
+    self, ComponentTypesEvent, ConfigLoadingEvent, ExplosionDetonateEvent, Flow, Hooks, HostSide,
+    RegisterCommandsEvent, RegisterConfigsEvent, Registrar, RegistrationContext,
+    RunModCommandEvent, ServerHost, ServerStoppingEvent, ServerTickEvent, WorldLifecycleEvent,
 };
 
 /// The mod keeps its state in the shared store, not in this struct: one store serves every chest in
@@ -48,6 +48,44 @@ impl Hooks for Mod {
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
         support::declare(r);
         support::declare_tank(r);
+    }
+
+    /// The `dimstorage:frequency` item component, registered before content loads so a
+    /// broken chest's or tank's drop can carry its frequency into its next placement.
+    fn component_types(&self, _context: &RegistrationContext, event: &mut ComponentTypesEvent<'_>) {
+        support::declare_component(event.types);
+    }
+
+    /// The tablet's allow-list config: the game writes the default file when it is missing
+    /// (upstream's `registerConfig`).
+    fn register_configs(&self, _host: HostSide<'_>, event: &mut RegisterConfigsEvent<'_>) {
+        support::register_config(event);
+    }
+
+    /// A registered config was read: the tablet's allow list takes the file's value
+    /// (upstream's `ModConfigEvent.Loading`).
+    fn config_loading(&self, _host: HostSide<'_>, event: &mut ConfigLoadingEvent<'_>) {
+        support::config_loaded(event);
+    }
+
+    /// A broken chest or tank stamps its frequency onto its own drop.
+    fn block_drops(
+        &self,
+        level: &dyn mod_api::LevelHost,
+        event: &mut mod_api::BlockDropsEvent<'_>,
+    ) -> Flow {
+        support::on_block_drops(level, event)
+    }
+
+    /// A click in the tablet's remote menu: a menu a mod opened moves nothing by itself, so
+    /// the port answers the click and commits the result to the store.
+    fn menu_clicked(&self, host: &mut dyn ServerHost, event: &mut mod_api::MenuClickedEvent) {
+        support::menu_clicked(host, event)
+    }
+
+    /// The tablet's remote menu closed: commit and forget it.
+    fn menu_closed(&self, host: &mut dyn ServerHost, event: &mut mod_api::MenuClosedEvent) {
+        support::menu_closed(host, event)
     }
 
     /// `/dimstorage channel|info|put|take`.

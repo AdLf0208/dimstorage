@@ -22,19 +22,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mod_api::{
-    BlockEntityPart, BlockEntityRef, BlockEntityTickEvent, BlockEntityTicksEvent, BlockPart,
-    BlockState, Command, CommandArgumentValue, CommandInvocation, CommandSource, Compound, Flow,
-    FluidResource, FluidStack, GameMode, Hand, Host, HostTransaction, ITEM_FLUIDS, Identifier,
-    InteractionResult, ItemKey, ItemPlace, ItemResource, ItemStack, LevelRef, ModContainer,
-    ModFluidTanks, PlayerRef, Registrar, RunModCommandEvent, ServerHost, ServerTickEvent,
-    ServerTickPhase, Tag, Text, WorldLifecycleEvent, WorldPhase,
+    AnalogOutputEvent, BlockEntityPart, BlockEntityRef, BlockEntityTickEvent,
+    BlockEntityTicksEvent, BlockPart, BlockState, BlockUpdateFlags, Command, CommandArgumentValue,
+    CommandInvocation, CommandSource, Compound, ConfigLoadingEvent, ConfigPath, Direction, FLUIDS,
+    Flow, FluidResource, FluidStack, GameMode, Hand, HasAnalogOutputEvent, Host, HostTransaction,
+    ITEM_FLUIDS, Identifier, InteractionResult, ItemKey, ItemPlace, ItemResource, ItemStack,
+    LevelHost, LevelRef, MenuButtonEvent, MenuRef, MenuReplace, ModContainer, ModFluidTanks,
+    NeighbourUpdate, PlayerRef, RegisterConfigsEvent, Registrar, RunModCommandEvent, ServerHost,
+    ServerTickEvent, ServerTickPhase, Tag, Text, WorldLifecycleEvent, WorldPhase,
 };
+// The screen half of a mod menu, kept on its own line so the big list stays as rustfmt left it.
+use mod_api::{ClientHost, Screen, ScreenClickEvent, ScreenDrawEvent, ScreenEvent};
 
 use crate::runtime::{
-    Frequency, MAX_STACK, SLOTS, Slot, Stack, Store, TANK_CAPACITY, Tank, TankFluid, TankStore,
-    commit, may_read, switch, sync, take_allowed, tank_switch, tank_sync, tank_transfer,
+    BucketSource, Click, Frequency, MAX_STACK, SLOTS, Slot, Stack, Store, TANK_CAPACITY,
+    TabletConfig, TabletState, Tank, TankButton, TankFluid, TankStore, WATER_BUCKET, commit,
+    may_break, may_manage, may_read, may_transfer, plan_click, swap_moved, switch, sync,
+    take_allowed, tank_analog_output, tank_bucket_source, tank_eject_amount, tank_switch,
+    tank_sync, tank_transfer,
 };
 
+/// This mod's id: the config's owner and the registry name the game knows it by.
+const MOD_ID: &str = "dimstorage";
 /// The dimensional chest of slice 1 (its item has the same id).
 const BLOCK: &str = "dimstorage:dimensional_chest";
 /// The block entity type the block declares; it is in this mod's namespace.
@@ -43,6 +52,457 @@ const BLOCK_ENTITY: &str = "dimensional_chest";
 const TANK_BLOCK: &str = "dimstorage:dimensional_tank";
 /// The tank's block entity type, also in this mod's namespace.
 const TANK_ENTITY: &str = "dimensional_tank";
+/// The tank's own menu type (`data/dimstorage/horizon/menu/dim_tank.json`): its
+/// screen is upstream's `ScreenDimTank` panel, laid over the block entity.
+const TANK_MENU: &str = "dimstorage:dim_tank";
+/// The item component that carries a chest's or tank's frequency (`component_types`).
+pub const COMPONENT: &str = "dimstorage:frequency";
+/// The tablet's item (a carried content item) and its component: the bound frequency
+/// and the autocollect flag, upstream's `FrequencyTabletComponent`.
+const TABLET_ITEM: &str = "dimstorage:dimensional_tablet";
+pub const TABLET_COMPONENT: &str = "dimstorage:frequency_tablet";
+
+/// Register the components that carry a frequency, before content loads.
+pub fn declare_component(types: &mut Vec<String>) {
+    types.push(COMPONENT.to_owned());
+    types.push(TABLET_COMPONENT.to_owned());
+}
+
+/// The `dimstorage:frequency` component: the frequency as its canonical text
+/// (`public,2`), the same spelling the block entity's compound and the store
+/// files already use. Upstream's codec is a record; the port carries its text.
+struct FrequencyTag;
+
+impl mod_api::Component for FrequencyTag {
+    type Value = Tag;
+
+    fn id(&self) -> &str {
+        COMPONENT
+    }
+
+    /// A value that is not the frequency text is not this component: the stack
+    /// reads as a default-frequency item rather than being guessed at.
+    fn decode(&self, value: &Tag) -> Option<Tag> {
+        match value {
+            Tag::String(_) => Some(value.clone()),
+            _ => None,
+        }
+    }
+
+    fn encode(&self, value: Tag) -> Tag {
+        value
+    }
+}
+
+/// The frequency a stack carries, if any.
+fn stack_frequency(stack: &ItemStack) -> Option<Frequency> {
+    match stack.get(&FrequencyTag)? {
+        Tag::String(text) => Frequency::parse(&text.to_string_lossy()),
+        _ => None,
+    }
+}
+
+/// Write a frequency into a stack's component patch; whether the stack took it.
+fn write_stack_frequency(stack: &mut ItemStack, frequency: Frequency) -> bool {
+    stack
+        .set(&FrequencyTag, Tag::String(frequency.text().as_str().into()))
+        .is_ok()
+}
+
+/// The chest's and the tank's item Part: a placed block takes the item's
+/// frequency, exactly as upstream's implicit-component application does. The
+/// frequency is queued into the same pending list the channel command uses;
+/// the next tick of the placed block applies it.
+pub struct Placed;
+
+#[mod_api::horizon_part]
+impl mod_api::ItemPart for Placed {
+    fn on_block_placed_by(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::OnBlockPlacedByEvent<'_>,
+    ) {
+        let Some(frequency) = stack_frequency(event.stack) else {
+            return;
+        };
+        queue_frequency(host, event.pos, frequency);
+    }
+}
+
+/// Queue a frequency for the block at `pos` (placement), replacing any queued one.
+fn queue_frequency(host: &dyn ServerHost, pos: [i32; 3], frequency: Frequency) {
+    let dimension = host.dimension().to_owned();
+    let mut guard = core();
+    let state = guard.get_or_insert_with(Core::default);
+    state
+        .pending
+        .retain(|(dim, at, _)| !(dim == &dimension && *at == pos));
+    state.pending.push((dimension, pos, frequency));
+}
+
+/// Stamp the frequency onto a broken chest's or tank's own drop (upstream's
+/// loot `copy_components` from the block entity). The saved compound is read
+/// through the event's held block entity; explosions carry none, so their
+/// drops stay plain.
+pub fn on_block_drops(level: &dyn LevelHost, event: &mut mod_api::BlockDropsEvent<'_>) -> Flow {
+    let Some(block) = level.state_block(event.state) else {
+        return Flow::Continue;
+    };
+    if block != BLOCK && block != TANK_BLOCK {
+        return Flow::Continue;
+    }
+    let Some(entity) = event.block_entity else {
+        return Flow::Continue;
+    };
+    let Some(saved) = level.block_entity_data(entity) else {
+        return Flow::Continue;
+    };
+    let frequency = read_frequency(&saved);
+    // Both loot tables drop exactly the block's own item (verified in data/), so every
+    // drop here is that item; the hook's LevelHost cannot name items to filter by.
+    for drop in event.drops.iter_mut() {
+        let _ = write_stack_frequency(&mut drop.stack, frequency.clone());
+    }
+    Flow::Continue
+}
+/// The `dimstorage:frequency_tablet` component: the tablet's frequency text and its
+/// autocollect flag (`public,7;1`). Upstream's codec is a record; the port carries text.
+struct TabletTag;
+
+impl mod_api::Component for TabletTag {
+    type Value = Tag;
+
+    fn id(&self) -> &str {
+        TABLET_COMPONENT
+    }
+
+    /// A value that is not the tablet's text is not this component: the stack reads as
+    /// an unbound tablet rather than being guessed at.
+    fn decode(&self, value: &Tag) -> Option<Tag> {
+        match value {
+            Tag::String(_) => Some(value.clone()),
+            _ => None,
+        }
+    }
+
+    fn encode(&self, value: Tag) -> Tag {
+        value
+    }
+}
+
+/// The tablet state a stack carries, if any.
+fn stack_tablet(stack: &ItemStack) -> Option<TabletState> {
+    match stack.get(&TabletTag)? {
+        Tag::String(text) => TabletState::parse(&text.to_string_lossy()),
+        _ => None,
+    }
+}
+
+/// Write the tablet state into a stack's component patch; whether the stack took it.
+fn write_stack_tablet(stack: &mut ItemStack, state: &TabletState) -> bool {
+    stack
+        .set(&TabletTag, Tag::String(state.text().as_str().into()))
+        .is_ok()
+}
+
+/// Write a tablet state into the held stack through its place (the event's stack is read
+/// only); whether the write landed.
+fn set_held_tablet(
+    host: &mut dyn ServerHost,
+    player: u128,
+    hand: Hand,
+    state: &TabletState,
+) -> bool {
+    let place = ItemPlace::PlayerHand { player, hand };
+    let state = state.clone();
+    host.transaction(|host, tx| -> Result<bool, ()> {
+        Ok(place.edit(host, tx, |stack| {
+            write_stack_tablet(stack, &state);
+        }))
+    })
+    .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
+// The tablet's allow-list config
+// ---------------------------------------------------------------------------
+
+/// The mod's config file, relative to the game's `config/` folder: the name NeoForge's
+/// `registerConfig` gives a server config (`<mod id>-server.toml`) when none is chosen.
+pub const CONFIG_FILE: &str = "dimstorage-server.toml";
+
+/// The allow list in force, with the file state it was last read from.
+struct TabletConfigFile {
+    config: TabletConfig,
+    /// The file's modification time in milliseconds at the last look. `None` means the text
+    /// was just delivered by a config hook (which already includes a world's
+    /// `serverconfig/` override), so the next look only records the file's state.
+    modified_millis: Option<u64>,
+}
+
+static TABLET_CONFIG: Mutex<Option<TabletConfigFile>> = Mutex::new(None);
+
+fn tablet_config_lock() -> std::sync::MutexGuard<'static, Option<TabletConfigFile>> {
+    TABLET_CONFIG
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Register the tablet's config: the game writes the default text to `config/` when the file is
+/// missing, as upstream's `ModContainer.registerConfig` does.
+pub fn register_config(event: &mut RegisterConfigsEvent<'_>) {
+    let default = TabletConfig::default().format();
+    event.configs.push(
+        mod_api::Config::new(MOD_ID, mod_api::ConfigKind::Server, &default).file(CONFIG_FILE),
+    );
+}
+
+/// A registered config was read (`ModConfigEvent.Loading`): ours becomes the allow list in
+/// force. Every mod hears every config, so the id is checked.
+pub fn config_loaded(event: &ConfigLoadingEvent<'_>) {
+    if event.config.mod_id != MOD_ID {
+        return;
+    }
+    let config = TabletConfig::parse(&event.config.text);
+    *tablet_config_lock() = Some(TabletConfigFile {
+        config,
+        modified_millis: None,
+    });
+}
+
+/// The allow list in force in the world phase, re-read when the file changed since the last
+/// look (a mid-session edit; `config_reloading` needs no hook of its own).
+fn tablet_config(host: &dyn Host) -> TabletConfig {
+    let Ok(path) = ConfigPath::new(CONFIG_FILE) else {
+        return TabletConfig::default();
+    };
+    let modified = host
+        .config_files()
+        .stat(&path)
+        .ok()
+        .flatten()
+        .map(|stat| stat.modified_millis);
+    let mut guard = tablet_config_lock();
+    let entry = guard.get_or_insert(TabletConfigFile {
+        config: TabletConfig::default(),
+        modified_millis: modified,
+    });
+    if entry.modified_millis.is_none() {
+        // The first look after a load: the loaded text stays in force, only the file's
+        // state is recorded, so a world's serverconfig override is not undone here.
+        entry.modified_millis = modified;
+    } else if modified != entry.modified_millis {
+        if let Ok(bytes) = host.config_files().read(&path) {
+            entry.config = TabletConfig::parse(&String::from_utf8_lossy(&bytes));
+        }
+        entry.modified_millis = modified;
+    }
+    entry.config.clone()
+}
+
+/// Write the allow list to the mod's config file through the checked file service and put it in
+/// force at once, so the running tablet's next tick reads the edited list (upstream's
+/// `ALLOW_LIST.set` saves the config and the value is live). Whether the file was written.
+fn write_tablet_config(host: &dyn ServerHost, config: &TabletConfig) -> bool {
+    let Ok(path) = ConfigPath::new(CONFIG_FILE) else {
+        return false;
+    };
+    let files = host.config_files();
+    if files.write(&path, config.format().as_bytes()).is_err() {
+        return false;
+    }
+    let modified_millis = files
+        .stat(&path)
+        .ok()
+        .flatten()
+        .map(|stat| stat.modified_millis);
+    *tablet_config_lock() = Some(TabletConfigFile {
+        config: config.clone(),
+        modified_millis,
+    });
+    true
+}
+
+/// The tablet's item Part: upstream's `DimTablet` use, use-on and inventory tick.
+pub struct Tablet;
+
+#[mod_api::horizon_part]
+impl mod_api::ItemPart for Tablet {
+    /// Upstream's `onItemUseFirst`: crouching on a chest binds the tablet to it (when the
+    /// player may access it), crouching elsewhere toggles autocollect.
+    fn use_on(
+        &self,
+        host: mod_api::HostSide<'_>,
+        event: &mut mod_api::UseOnEvent<'_>,
+    ) -> Option<InteractionResult> {
+        let mod_api::HostSide::Server(host) = host else {
+            return None;
+        };
+        tablet_use_on(host, event)
+    }
+
+    /// Upstream's `use`: right-click in the air opens the bound store as a menu.
+    fn use_item(
+        &self,
+        host: mod_api::HostSide<'_>,
+        event: &mut mod_api::UseItemEvent<'_>,
+    ) -> Option<InteractionResult> {
+        let mod_api::HostSide::Server(host) = host else {
+            return None;
+        };
+        tablet_use_item(host, event)
+    }
+
+    /// Upstream's `inventoryTick`: autocollect moves the configured items from the
+    /// player's inventory into the bound store.
+    fn inventory_tick(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::InventoryTickEvent<'_>,
+    ) {
+        tablet_tick(host, event);
+    }
+}
+
+/// The connected player with `uuid`, for a message from an item hook (`Players` has no
+/// lookup by id; the server's player list is short).
+fn player_of(host: &dyn ServerHost, uuid: u128) -> Option<PlayerRef> {
+    host.players()
+        .server_players()
+        .into_iter()
+        .find(|player| player.uuid() == uuid)
+}
+
+/// The body of the tablet's `use_on`. Returns `None` (no answer) unless it bound, so the
+/// block still gets the click as before.
+fn tablet_use_on(
+    host: &mut dyn ServerHost,
+    event: &mut mod_api::UseOnEvent<'_>,
+) -> Option<InteractionResult> {
+    if event.hand != Hand::Main {
+        return None;
+    }
+    let player = player_of(&*host, event.player)?;
+    if !player.entity().is_shift_key_down(&*host).unwrap_or(false) {
+        return None;
+    }
+    // On a chest: bind the tablet to its frequency, as upstream's canAccess gate.
+    if let Some(frequency) = chest_frequency(host, event.pos) {
+        let mine = owner_text(event.player);
+        if may_manage(false, Some(&mine), &frequency) {
+            let state = TabletState {
+                frequency,
+                autocollect: false,
+            };
+            set_held_tablet(host, event.player, event.hand, &state);
+            tell(host, player, "Linked to chest");
+            return Some(InteractionResult::Success);
+        }
+        tell(host, player, "Access Denied!");
+        return None;
+    }
+    // Elsewhere: toggle the bound tablet's autocollect.
+    if let Some(mut state) = stack_tablet(event.stack) {
+        state.autocollect = !state.autocollect;
+        set_held_tablet(host, event.player, event.hand, &state);
+        tell(
+            host,
+            player,
+            if state.autocollect {
+                "Enabled autocollect"
+            } else {
+                "Disabled autocollect"
+            },
+        );
+    }
+    None
+}
+
+/// The body of the tablet's `use_item`: upstream opens `DimTabletMenu` for a bound
+/// frequency the player may access. The open itself is queued for the tick's end
+/// (`open_tablet_menus`): inside an item use the player's state is swapped in and the
+/// LAN hub is held, the moment akashictome measured as unable to open a menu.
+fn tablet_use_item(
+    host: &mut dyn ServerHost,
+    event: &mut mod_api::UseItemEvent<'_>,
+) -> Option<InteractionResult> {
+    if event.hand != Hand::Main {
+        return None;
+    }
+    let state = stack_tablet(event.stack)?;
+    let player = player_of(&*host, event.player)?;
+    let mine = owner_text(event.player);
+    if !may_manage(false, Some(&mine), &state.frequency) {
+        tell(host, player, "That frequency belongs to another player.");
+        return Some(InteractionResult::Success);
+    }
+    {
+        let mut guard = core();
+        let state_core = guard.get_or_insert_with(Core::default);
+        state_core
+            .tablet_opens
+            .retain(|(who, _)| *who != event.player);
+        state_core
+            .tablet_opens
+            .push((event.player, state.frequency.clone()));
+    }
+    Some(InteractionResult::Success)
+}
+
+/// The body of the tablet's `inventory_tick`: for every player inventory slot holding an
+/// item on the tablet's list, deposit what the store takes and put the rest back.
+fn tablet_tick(host: &mut dyn ServerHost, event: &mut mod_api::InventoryTickEvent<'_>) {
+    let Some(state) = stack_tablet(event.stack) else {
+        return;
+    };
+    if !state.autocollect {
+        return;
+    }
+    let Some(player) = host.players().acting_player() else {
+        return;
+    };
+    let uuid = player.uuid();
+    // The allow list in force: the config file's, read once per tick (a mid-session edit
+    // is re-read here; the world's serverconfig copy arrives through `config_loading`).
+    let collects = tablet_config(&*host);
+    for slot in 0..MAIN_SLOTS as i32 {
+        let place = ItemPlace::PlayerSlot { player: uuid, slot };
+        let Some(stack) = place.stack(host) else {
+            continue;
+        };
+        let id = stack.item().id(&*host);
+        if !collects.collects(&id) {
+            continue;
+        }
+        let Some(stored) = StoredItem::of(&*host, &stack) else {
+            continue;
+        };
+        let left = {
+            let mut guard = core();
+            let state_core = guard.get_or_insert_with(Core::default);
+            // Before the world loads there is no store to collect into (the first server
+            // tick loads it); a deposit would land in the store the load then replaces.
+            if state_core.world.is_none() {
+                stored.count()
+            } else {
+                let left = state_core
+                    .store
+                    .deposit(&state.frequency, &stored, MAX_STACK);
+                if left != stored.count() {
+                    state_core.dirty = true;
+                }
+                left
+            }
+        };
+        let moved = stored.count().saturating_sub(left);
+        if moved > 0 {
+            let resource = ItemResource::of(&stack);
+            let _ = host.transaction(|host, tx| -> Result<u32, ()> {
+                Ok(place.extract(host, tx, &resource, moved))
+            });
+        }
+    }
+}
 /// The store lives beside the world, so backups and the world travel together.
 const STORE_DIR: &str = "dimstorage";
 const STORE_FILE: &str = "inventories.dat";
@@ -232,6 +692,11 @@ struct Core {
     /// chest's copy of the channel is a *share* of it ([`runtime::share`]), so two loaded chests
     /// can never dispense the same items.
     mirrors: BTreeMap<Frequency, BTreeMap<u64, Mirror>>,
+    /// The tablet menus a player asked to open; drained at the tick's end (the open needs the
+    /// LAN hub free, which an item use is not).
+    tablet_opens: Vec<(u128, Frequency)>,
+    /// Each open tablet menu: the channel it shows and the slots it last synced.
+    tablet_menus: HashMap<(u128, i32), TabletMenu>,
     dirty: bool,
     ticks: u64,
     last_save: u64,
@@ -246,6 +711,8 @@ impl Default for Core {
             snapshots: HashMap::new(),
             pending: Vec::new(),
             mirrors: BTreeMap::new(),
+            tablet_opens: Vec::new(),
+            tablet_menus: HashMap::new(),
             dirty: false,
             ticks: 0,
             last_save: 0,
@@ -262,6 +729,47 @@ fn core() -> std::sync::MutexGuard<'static, Option<Core>> {
     CORE.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+/// The comparator strength each loaded tank currently reports, keyed by
+/// (dimension, position) — the same key the tank mirror table uses. The pin's
+/// `analog_output` hook receives a `&dyn LevelHost`, which cannot resolve a
+/// block entity from a position, so the tank's own tick (which owns the
+/// channel balance) publishes its strength here and the Part reads the mirror.
+/// A tank tick runs every game tick, so the value is at most one tick old; a
+/// change is woken into neighbouring comparators with an `OutputSignal`
+/// neighbour update, exactly as the hook's documentation prescribes.
+type AnalogCache = HashMap<(String, [i32; 3]), i32>;
+
+static ANALOG: std::sync::LazyLock<Mutex<AnalogCache>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn analog_lock() -> std::sync::MutexGuard<'static, HashMap<(String, [i32; 3]), i32>> {
+    ANALOG.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// The strength a comparator reads at `pos` in `dimension`, or 0 before the
+/// tank there has ticked.
+fn analog_at(dimension: &str, pos: [i32; 3]) -> i32 {
+    analog_lock()
+        .get(&(dimension.to_owned(), pos))
+        .copied()
+        .unwrap_or(0)
+        .clamp(0, 15)
+}
+
+/// Publish one tank's comparator strength. A changed value wakes the
+/// comparators beside it; an equal value does nothing, so an idle tank costs
+/// no neighbour updates.
+fn publish_tank_analog(host: &mut dyn ServerHost, dimension: &str, pos: [i32; 3], amount: i32) {
+    let strength = tank_analog_output(amount);
+    let changed = analog_lock().insert((dimension.to_owned(), pos), strength) != Some(strength);
+    if changed
+        && let Some(level) = host.level(dimension)
+        && let Some(state) = level.block_state(&*host, pos)
+    {
+        let _ = level.update_neighbors(host, pos, state, NeighbourUpdate::OutputSignal);
+    }
+}
+
 /// A uid for a block entity, unique across a save: the time and a counter.
 fn fresh_uid() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -270,6 +778,99 @@ fn fresh_uid() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos() as u64);
     now.rotate_left(17) ^ count.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// Whether a tank's saved compound carries auto-eject on (absent is off, as upstream's
+/// default; a tank saved before this slice reads off and upgrades on toggle).
+fn read_eject(nbt: &Compound) -> bool {
+    match nbt.get(&"auto_eject".into()) {
+        Some(Tag::Byte(on)) => *on != 0,
+        Some(Tag::Int(on)) => *on != 0,
+        _ => false,
+    }
+}
+
+/// Whether a tank's saved compound is locked: upstream's `locked` on the shared frequency
+/// owner (absent is unlocked, its default). A locked tank moves no fluid through it.
+fn read_locked(nbt: &Compound) -> bool {
+    match nbt.get(&"locked".into()) {
+        Some(Tag::Byte(on)) => *on != 0,
+        Some(Tag::Int(on)) => *on != 0,
+        _ => false,
+    }
+}
+
+/// Push this tank's channel fluid to neighbouring fluid handlers, upstream's
+/// `ejectLiquid`: per tick, per side, at most [`tank_eject_amount`] millibuckets,
+/// skipping a same-frequency tank neighbour (the channel is already shared). The
+/// neighbour insert commits in a transaction first; only what it took is drained
+/// from the channel store, so a refused push leaves the source whole.
+fn eject_tick(host: &mut dyn ServerHost, dimension: &str, pos: [i32; 3], frequency: &Frequency) {
+    let Some(level) = host.level(dimension) else {
+        return;
+    };
+    const SIDES: [([i32; 3], Direction); 6] = [
+        ([1, 0, 0], Direction::West),
+        ([-1, 0, 0], Direction::East),
+        ([0, 1, 0], Direction::Down),
+        ([0, -1, 0], Direction::Up),
+        ([0, 0, 1], Direction::North),
+        ([0, 0, -1], Direction::South),
+    ];
+    for (offset, face) in SIDES {
+        let npos = [pos[0] + offset[0], pos[1] + offset[1], pos[2] + offset[2]];
+        if let Some(entity) = our_tank_entity(&*host, level, npos)
+            && let Some(data) = entity.data(&*host)
+            && &read_frequency(&data) == frequency
+        {
+            continue;
+        }
+        let held = {
+            let guard = core();
+            guard.as_ref().and_then(|state| state.tanks.get(frequency))
+        };
+        let Some(fluid) = held else {
+            return;
+        };
+        let want = tank_eject_amount(fluid.amount, true);
+        if want <= 0 {
+            return;
+        }
+        let want_u32 = u32::try_from(want).unwrap_or(0);
+        let Some(key) = host.fluid_key(&fluid.id) else {
+            continue;
+        };
+        let resource = FluidResource::of(&FluidStack::new(key, 1));
+        let mut inserted = 0u32;
+        for _ in 0..16 {
+            if inserted >= want_u32 {
+                break;
+            }
+            let took = host
+                .transaction(|host, tx| -> Result<u32, ()> {
+                    let Some(tanks) = level.capability(host, &FLUIDS, npos, Some(face)) else {
+                        return Ok(0);
+                    };
+                    Ok(tanks.insert(host, tx, 0, &resource, want_u32 - inserted))
+                })
+                .unwrap_or(0);
+            if took == 0 {
+                break;
+            }
+            inserted += took;
+        }
+        if inserted > 0 {
+            let mut guard = core();
+            let state = guard.get_or_insert_with(Core::default);
+            if state
+                .tanks
+                .drain(frequency, &fluid.id, i32::try_from(inserted).unwrap_or(0))
+                .is_some()
+            {
+                state.dirty = true;
+            }
+        }
+    }
 }
 
 /// The chest's frequency from its saved compound; the default when absent or unreadable. Inserts
@@ -426,8 +1027,12 @@ fn close_world(save: bool) {
         state.tanks = TankStore::new();
         state.snapshots.clear();
         state.pending.clear();
+        state.tablet_opens.clear();
+        state.tablet_menus.clear();
         state.dirty = false;
     }
+    // The comparator mirror's positions belong to the world that just closed.
+    analog_lock().clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -446,6 +1051,10 @@ pub fn declare(r: &mut dyn Registrar) {
     r.block_entity_part(&kind, ChestEntity)
         .expect("the chest's Part attaches to the type this mod just declared");
     r.block_container(&chest, container());
+    let chest_item = r.item_key(BLOCK);
+    r.item_part(chest_item, Placed);
+    let tablet = r.item_key(TABLET_ITEM);
+    r.item_part(tablet, Tablet);
 }
 
 /// Declare the tank: a block entity type with its Part, and one 16000 mB tank every
@@ -459,6 +1068,25 @@ pub fn declare_tank(r: &mut dyn Registrar) {
     r.block_entity_part(&kind, TankBlock)
         .expect("the tank's Part attaches to the type this mod just declared");
     r.block_fluids(&tank, tanks());
+    // Upstream's DimTankMenu is the tank's screen over its block entity, with no
+    // item slots of its own. The pin's menu types need at least one container
+    // slot, and a block menu must match its container's count: one slot, hidden
+    // by the screen, is the minimum expressible shape.
+    r.block_container(&tank, tank_container());
+    let tank_item = r.item_key(TANK_BLOCK);
+    r.item_part(tank_item, Placed);
+}
+
+/// The tank's one container slot: reachable from no face and holding nothing the
+/// port writes; the tank's screen hides it (`Screen.slots[0] = None`).
+fn tank_container() -> ModContainer {
+    ModContainer {
+        slots: 1,
+        faces: std::array::from_fn(|_| Vec::new()),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        menu: Some(TANK_MENU.to_owned()),
+    }
 }
 
 /// The tank's fluid capability: one tank of the upstream capacity, every face on
@@ -492,18 +1120,28 @@ fn container() -> ModContainer {
     }
 }
 
-/// `/dimstorage channel|info|put|take`.
+/// `/dimstorage …` and its upstream alias `/dimtablet …`: the same command family under both roots.
+/// Upstream registers `dimtablet` and redirects `dimstorage` to it; the pin has no redirect, so both
+/// are registered and [`run_command`] folds the alias onto the canonical root.
 pub fn declare_commands(commands: &mut Vec<Command>) {
-    commands.push(Command::new(
-        "dimstorage channel <pos:block_pos> <channel:integer>",
-    ));
-    commands.push(Command::new("dimstorage info <pos:block_pos>"));
-    commands.push(Command::new(
-        "dimstorage put <pos:block_pos> <count:integer>",
-    ));
-    commands.push(Command::new(
-        "dimstorage take <pos:block_pos> <slot:integer> <count:integer>",
-    ));
+    let usages = [
+        "channel <pos:block_pos> <channel:integer>",
+        "own <pos:block_pos>",
+        "lock <pos:block_pos>",
+        "info <pos:block_pos>",
+        "eject <pos:block_pos>",
+        "put <pos:block_pos> <count:integer>",
+        "take <pos:block_pos> <slot:integer> <count:integer>",
+        "add",
+        "remove",
+        "list",
+        "removeAll",
+    ];
+    for root in crate::runtime::COMMAND_ROOTS {
+        for usage in usages {
+            commands.push(Command::new(&format!("{root} {usage}")));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -561,17 +1199,24 @@ fn push_access(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) {
             return;
         };
         let snapshot = state.snapshots.get(&uid).cloned();
-        let committed = commit(
+        let write = commit(
             &stored_slots(&*host, &current),
             snapshot.as_deref(),
             &mut state.store,
             &frequency,
         );
-        if committed {
+        if write.changed {
             state.dirty = true;
         }
-        // This chest's new snapshot is what the store holds for it, after the delta.
-        state.snapshots.insert(uid, state.store.slots(&frequency));
+        if write.refused {
+            // The store refused this channel (a new frequency at the cap): drop the
+            // snapshot so the chest's kept copy is re-presented as a bootstrap next
+            // tick instead of being read against the store's empty answer.
+            state.snapshots.remove(&uid);
+        } else {
+            // This chest's new snapshot is what the store holds for it, after the delta.
+            state.snapshots.insert(uid, state.store.slots(&frequency));
+        }
         let limit = SYNC_MIRRORS_PER_ACCESS;
         state
             .mirrors
@@ -733,7 +1378,14 @@ fn tick_chest(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
         if synced.store_changed {
             state.dirty = true;
         }
-        state.snapshots.insert(uid, synced.items.clone());
+        if synced.refused {
+            // As in `push_access`: a refused channel keeps its local copy, and the
+            // snapshot is dropped so the copy retries as a bootstrap (and is kept,
+            // not wiped against the store's empty answer) on the next tick.
+            state.snapshots.remove(&uid);
+        } else {
+            state.snapshots.insert(uid, synced.items.clone());
+        }
         out = synced.items;
     }
     if out != current {
@@ -831,8 +1483,66 @@ fn channel_admits(frequency: &Frequency) -> bool {
         .is_none_or(|state| state.tanks.admits(frequency))
 }
 
+/// Whether `fluid` is water (source or flowing), the test upstream's
+/// `SimpleWaterloggedBlock.getStateForPlacement` makes. The placement hook only gets a
+/// `LevelHost`, which cannot read a fluid key's id (`FluidKey::id` needs a full `Host`),
+/// so the identity is the one water's own block states resolve to.
+fn is_water(level: &dyn LevelHost, fluid: mod_api::FluidState) -> bool {
+    if fluid.is_empty() {
+        return false;
+    }
+    ["minecraft:water", "minecraft:water[level=1]"]
+        .iter()
+        .any(|id| {
+            level
+                .block_state_id(id)
+                .and_then(|state| level.state_fluid_state(state))
+                .is_some_and(|water| water.fluid == fluid.fluid)
+        })
+}
+
 #[mod_api::horizon_part]
 impl BlockPart for TankBlock {
+    /// The tank has a comparator output: upstream's tank reports its fill level.
+    fn has_analog_output(&self, level: &dyn LevelHost, event: &mut HasAnalogOutputEvent) {
+        if level.state_block(event.state) == Some(TANK_BLOCK) {
+            event.output = true;
+        }
+    }
+
+    /// The strength the tank's tick last published for this position (one per
+    /// bucket, clamped to the wire's 0..=15 by [`tank_analog_output`]).
+    fn analog_output(&self, level: &dyn LevelHost, event: &mut AnalogOutputEvent) {
+        if level.state_block(event.state) == Some(TANK_BLOCK) {
+            event.output = analog_at(
+                event.dimension.key().id(),
+                [event.pos.x, event.pos.y, event.pos.z],
+            );
+        }
+    }
+
+    /// The state a tank is placed in: upstream's `SimpleWaterloggedBlock.getStateForPlacement`
+    /// reads the fluid at the position and sets `waterlogged` when it is water. The tank's
+    /// glass template has no such property, so the tank declares it
+    /// (`data/dimstorage/horizon/block/dimensional_tank.json`).
+    fn state_for_placement(
+        &self,
+        level: &dyn LevelHost,
+        event: &mut mod_api::StateForPlacementEvent<'_>,
+    ) -> Option<Option<BlockState>> {
+        if level.state_block(event.state) != Some(TANK_BLOCK) {
+            return None;
+        }
+        let value = if is_water(level, event.fluid) {
+            "true"
+        } else {
+            "false"
+        };
+        level
+            .state_with_property(event.state, "waterlogged", value)
+            .map(Some)
+    }
+
     /// A bucket (or any fluid container) on the tank: empty it in, or fill it out,
     /// through the game's own fluid handler over this block's `fluids` capability,
     /// so the bucket's item, sound and game event are vanilla's. The transfer is
@@ -867,6 +1577,134 @@ impl BlockEntityPart for TankBlock {
     fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
         tick_tank(host, event);
     }
+
+    /// Upstream's `BaseScreen` panel: 176 x 220, the player inventory at its
+    /// y=140, and the menu's one container slot hidden (the pin needs one;
+    /// upstream's DimTankMenu has none).
+    fn screen(&self, _host: &dyn Host, event: &mut ScreenEvent<'_>) -> Option<Screen> {
+        if event.block != TANK_BLOCK {
+            return None;
+        }
+        Some(Screen {
+            width: 176.0,
+            height: 220.0,
+            slots: vec![None],
+            inventory_y: 140.0,
+            inventory_x: 8.0,
+            own_background: true,
+            ..Screen::default()
+        })
+    }
+
+    /// The tank's fluid readout over the carried GUI, from the menu's data slots
+    /// `[amount, capacity, id length, id words…]`.
+    fn screen_draw(&self, _host: &dyn ClientHost, event: &mut ScreenDrawEvent<'_>) {
+        if event.block != TANK_BLOCK {
+            return;
+        }
+        let [x, y] = event.origin;
+        event.draw.sprite(
+            "dimstorage:gui/dimtank",
+            [0.0, 0.0, 176.0, 220.0],
+            [x, y, 176.0, 220.0],
+            None,
+        );
+        let amount = event.data.first().copied().unwrap_or(0).max(0);
+        let capacity = event.data.get(1).copied().unwrap_or(0);
+        if capacity > 0 && amount > 0 {
+            let filled = (amount.min(capacity) as f32 / capacity as f32) * 60.0;
+            event.draw.fill(
+                [x + 11.0, y + 21.0 + (60.0 - filled), 20.0, filled],
+                0xFF3F_76E4,
+            );
+        }
+        let text = crate::runtime::tank_menu_text(event.data);
+        event
+            .draw
+            .text(&text, [x + 50.0, y + 25.0], 0xFF40_4040, false);
+        // The owner/lock/auto-eject buttons, where upstream's FrequencyScreen
+        // puts them: a panel beside the tank's at its right.
+        let (locked, auto_eject) = crate::runtime::tank_menu_flags(event.data);
+        let owner = crate::runtime::tank_menu_owner(event.data);
+        for button in TankButton::ALL {
+            let [bx, by, width, height] = button.rect();
+            let [bx, by] = [x + bx, y + by];
+            event.draw.fill([bx, by, width, height], 0xFFC6_C6C6);
+            event.draw.fill([bx, by, width, 1.0], 0xFF8B_8B8B);
+            event.draw.text(
+                &button.label(locked, auto_eject, &owner),
+                [bx + 4.0, by + 6.0],
+                0xFF40_4040,
+                false,
+            );
+        }
+    }
+
+    /// A left press on one of the tank screen's buttons names its menu button;
+    /// the press then goes no further.
+    fn screen_click(
+        &self,
+        _host: &dyn ClientHost,
+        event: &mut ScreenClickEvent<'_>,
+    ) -> Option<i32> {
+        if event.block != TANK_BLOCK {
+            return None;
+        }
+        let button = crate::runtime::tank_button_at(event.at, event.right)?;
+        Some(button.id())
+    }
+
+    /// The server half of a tank screen button (`clickMenuButton`): toggle the
+    /// lock or the auto-eject in the tank's saved compound, or move the
+    /// frequency between the clicking player and public (upstream's buttons).
+    fn menu_button(&self, host: &mut dyn ServerHost, event: &mut MenuButtonEvent<'_>) {
+        tank_button(host, event);
+    }
+}
+
+/// The body of the tank's `menu_button`.
+fn tank_button(host: &mut dyn ServerHost, event: &mut MenuButtonEvent<'_>) {
+    let Some(button) = TankButton::from_id(event.context.id) else {
+        return;
+    };
+    let Some(player) = host.player(event.context.player) else {
+        return;
+    };
+    let mine = owner_text(player.uuid());
+    let frequency = read_frequency(&event.entity.nbt);
+    // The button belongs to whoever may open the screen: the frequency's owner
+    // or anyone on a public one (upstream's canAccess; the menu is no operator
+    // path, so unlike /dimstorage lock there is no operator exception here).
+    if !may_manage(false, Some(&mine), &frequency) {
+        return;
+    }
+    match button {
+        TankButton::Lock => {
+            let on = !read_locked(&event.entity.nbt);
+            event
+                .entity
+                .nbt
+                .insert("locked".into(), Tag::Byte(i8::from(on)));
+        }
+        TankButton::AutoEject => {
+            let on = !read_eject(&event.entity.nbt);
+            event
+                .entity
+                .nbt
+                .insert("auto_eject".into(), Tag::Byte(i8::from(on)));
+        }
+        TankButton::Owner => {
+            // Upstream's swapOwner: an owned frequency goes public, a public
+            // one belongs to the clicking player. Queued like /dimstorage own,
+            // so the tank commits its old channel on its next tick.
+            let owner = if frequency.owner.is_some() {
+                None
+            } else {
+                Some(mine)
+            };
+            queue_frequency(host, event.context.pos, frequency.owned(owner));
+        }
+    }
 }
 
 /// What a click's container may do with the channel before the game's handler runs.
@@ -885,17 +1723,42 @@ fn tank_use(host: &mut dyn ServerHost, event: &mod_api::UseItemOnEvent<'_>) -> I
     let Some(level) = host.level(click.dimension.key().id()) else {
         return InteractionResult::Pass;
     };
-    // Bring this tank's copy up to the channel's truth before anything reads it:
-    // a sibling may have filled or drained it since this tank's last tick.
-    let Some((frequency, before, channel)) = sync_tank_at(host, level, click.pos) else {
-        return InteractionResult::Pass;
-    };
     let Some(player) = host.player(click.player) else {
         return InteractionResult::Pass;
     };
-    match tank_move(host, click, &frequency, &channel) {
+    // Upstream's canAccess in useItemOn, before the storage is touched: a public
+    // frequency is open to anyone, another player's only to its owner (upstream has
+    // no operator exception on the click path). A foreign tank refuses the click
+    // with a message, so the bucket, the tank and its channel stay as they were.
+    let Some(frequency) = tank_frequency(host, click.pos) else {
+        return InteractionResult::Pass;
+    };
+    let mine = owner_text(player.uuid());
+    if !may_manage(false, Some(&mine), &frequency) {
+        tell(host, player, "That frequency belongs to another player.");
+        return InteractionResult::Success;
+    }
+    // Upstream's DimTank is a SimpleWaterloggedBlock, so the water its state holds
+    // is the block's own: an empty bucket takes it before the tank's channel. The
+    // engine cannot run that pickup itself (the glass template does not implement
+    // SimpleWaterlogged; no content field declares an interface), so the part does
+    // what BucketPickup.pickupBlock would: clear the property, hand a water bucket
+    // over. The channel is neither read nor written here.
+    let states = mod_api::HostBlockStates::block_states(&*host);
+    let property = event.state.property(&states, "waterlogged");
+    let waterlogged = property.ok().flatten() == Some("true");
+    let held = click.stack.map(|stack| stack.item().id(&*host));
+    if tank_bucket_source(waterlogged, held.as_deref()) == BucketSource::Waterlogged
+        && take_waterlogged(host, level, event.state, click)
+    {
+        return InteractionResult::Success;
+    }
+    let Some(at) = sync_tank_at(host, level, click.pos) else {
+        return InteractionResult::Pass;
+    };
+    match tank_move(host, click, &at.frequency, &at.channel, at.locked) {
         TankMove::Refused(line) => {
-            // A capacity refusal is decided before the handler moves anything, and
+            // A lock or capacity refusal is decided before the handler moves anything, and
             // the click is consumed so the held bucket does not try the world.
             tell(host, player, line);
             return InteractionResult::Success;
@@ -907,28 +1770,105 @@ fn tank_use(host: &mut dyn ServerHost, event: &mod_api::UseItemOnEvent<'_>) -> I
     ) {
         // The handler moved fluid into or out of this tank's copy. Commit that
         // delta to the channel's one balance now, before success is reported.
-        commit_tank_at(host, level, click.pos, &before);
+        commit_tank_at(host, level, click.pos, &at.before);
+        return InteractionResult::Success;
+    }
+    // Upstream's BlockEntityDimTank opens its menu when the fluid handler did
+    // not interact. The engine opens a mod block's menu only when the mod asks,
+    // so the tank asks here (a vanilla container's own use does it for its block).
+    if let Some(entity) = host.block_entity(level, click.pos)
+        && matches!(player.open_menu(host, entity), Ok(true))
+    {
         return InteractionResult::Success;
     }
     if click.stack.is_some() {
-        // An item that is not a fluid container: let the game have the click.
+        // An item that is not a fluid container and could not open the menu:
+        // let the game have the click.
         return InteractionResult::Pass;
     }
-    // An empty hand: answer with the channel's contents, the port's stand-in for
-    // the deferred tank screen.
+    // An empty hand with no menu to open: answer with the channel's contents.
     let line = tank_readout(host, click.pos);
     tell(host, player, &line);
     InteractionResult::Success
 }
 
+/// The water bucket an empty one becomes, when this game knows it.
+fn water_bucket(host: &mut dyn ServerHost) -> Option<ItemStack> {
+    let id = Identifier::parse(WATER_BUCKET).ok()?;
+    let key = host.item_key(&id)?;
+    ItemStack::new(key, 1)
+}
+
+/// The inventory slot a click's hand is (`player_inventory_slots`' numbers):
+/// the selected hotbar slot for the main hand, 40 (offhand) for the other.
+fn hand_slot(host: &dyn Host, player: PlayerRef, hand: Hand) -> Option<u32> {
+    let slot = match hand {
+        Hand::Main => player.selected_slot(host)?,
+        Hand::Off => 40,
+    };
+    u32::try_from(slot).ok()
+}
+
+/// Take the water a tank's `waterlogged` state holds through an empty bucket, as
+/// vanilla's `SimpleWaterloggedBlock.pickupBlock` does: clear the property, then
+/// hand the bucket's worth back. A stack of one (or a creative player) has its
+/// hand replaced by the water bucket; a bigger stack gives one bucket and puts
+/// the water bucket in the inventory as `/give` does. The channel is untouched.
+fn take_waterlogged(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    state: BlockState,
+    click: &mod_api::BlockClick<'_>,
+) -> bool {
+    let Some(held) = click.stack else {
+        return false;
+    };
+    let Some(player) = host.player(click.player) else {
+        return false;
+    };
+    let Some(water) = water_bucket(host) else {
+        return false;
+    };
+    let states = mod_api::HostBlockStates::block_states(&*host);
+    let dry = state.with(&states, "waterlogged", "false").ok();
+    let Some(dry) = dry else {
+        return false;
+    };
+    let flags = BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS;
+    if !matches!(level.set_block(host, click.pos, dry, flags), Ok(true)) {
+        return false;
+    }
+    let handed = hand_slot(&*host, player, click.hand).is_some_and(|slot| {
+        if player.game_mode(&*host) == Some(GameMode::Creative) || held.count() <= 1 {
+            player.set_inventory_slot(host, slot, Some(water)).is_ok()
+        } else {
+            match ItemStack::new(held.item(), held.count() - 1) {
+                Some(rest) => {
+                    player.set_inventory_slot(host, slot, Some(rest)).is_ok()
+                        && player.give_stack(host, water).is_ok()
+                }
+                // A one-item stack under a bigger count cannot happen; empty the hand.
+                None => player.set_inventory_slot(host, slot, Some(water)).is_ok(),
+            }
+        }
+    });
+    if !handed {
+        // A hand that cannot take the bucket must not lose the water: put it back.
+        let _ = level.set_block(host, click.pos, state, flags);
+    }
+    handed
+}
+
 /// Decide whether the held container's whole transfer fits the channel, using the
 /// item's own fluid handler: a fill needs as much free room as the container
-/// holds, and a drain needs the channel to fill a container of its fluid.
+/// holds, and a drain needs the channel to fill a container of its fluid. A
+/// locked tank refuses every transfer first.
 fn tank_move(
     host: &mut dyn ServerHost,
     click: &mod_api::BlockClick<'_>,
     frequency: &Frequency,
     channel: &Tank,
+    locked: bool,
 ) -> TankMove {
     let place = ItemPlace::PlayerHand {
         player: click.player,
@@ -937,6 +1877,9 @@ fn tank_move(
     let Some(handler) = place.capability(host, &ITEM_FLUIDS) else {
         return TankMove::NotFluid;
     };
+    if !may_transfer(locked) {
+        return TankMove::Refused("The tank is locked.");
+    }
     let held = (0..handler.size(host))
         .find_map(|index| handler.resource(host, index).map(|fluid| (index, fluid)));
     if let Some((index, fluid)) = held {
@@ -973,20 +1916,28 @@ fn tank_move(
     TankMove::Whole
 }
 
+/// One tank's state at a click, after its copy was aligned with the channel.
+struct TankAt {
+    frequency: Frequency,
+    /// The tank's contents before the click (the delta's base).
+    before: Tank,
+    /// The channel's value (what the tank now shows).
+    channel: Tank,
+    /// Upstream's `isLocked` on the block entity: a locked tank moves no fluid.
+    locked: bool,
+}
+
 /// Mirror the tank at `pos` with the channel store before an access, as the
 /// chest's `contents_changed` commits its own at the point of access. Answers the
-/// channel's value (what the tank now shows).
-fn sync_tank_at(
-    host: &mut dyn ServerHost,
-    level: LevelRef,
-    pos: [i32; 3],
-) -> Option<(Frequency, Tank, Tank)> {
+/// channel's value (what the tank now shows) and its lock.
+fn sync_tank_at(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) -> Option<TankAt> {
     ensure_world(host);
     let entity = our_tank_entity(&*host, level, pos)?;
     let mut nbt = entity.data(&*host)?;
     let frequency = be_frequency(&mut nbt);
     let current = read_tank(&nbt);
     let snapshot = read_synced(&nbt);
+    let locked = read_locked(&nbt);
     let (out, channel) = {
         let mut guard = core();
         let state = guard.get_or_insert_with(Core::default);
@@ -1003,7 +1954,12 @@ fn sync_tank_at(
     // so it is not destroyed by the next sync.
     set_synced(&mut data, &channel);
     let _ = entity.merge_data(host, data);
-    Some((frequency, out, channel))
+    Some(TankAt {
+        frequency,
+        before: out,
+        channel,
+        locked,
+    })
 }
 
 /// Commit a transfer the game's handler just made in this tank's copy to the
@@ -1091,6 +2047,24 @@ fn tick_tank(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
         // clamped away by the next sync.
         set_synced(&mut event.entity.nbt, &channel);
     }
+    // The comparator mirror follows what this tank shows after the sync, so a
+    // sibling's bucket fill is visible here within a tick of it landing.
+    let shown = out.as_ref().map_or(0, |fluid| fluid.amount);
+    publish_tank_analog(host, &dimension, pos, shown);
+    // The tank menu's data slots: the channel's contents and the button
+    // state, which its screen draws.
+    let mut data = crate::runtime::tank_menu_data(&out, TANK_CAPACITY);
+    data.extend(crate::runtime::tank_menu_state_data(
+        read_locked(&event.entity.nbt),
+        read_eject(&event.entity.nbt),
+        frequency.owner.as_deref(),
+    ));
+    if event.entity.data != data {
+        event.entity.data = data;
+    }
+    if read_eject(&event.entity.nbt) {
+        eject_tick(host, &dimension, pos, &frequency);
+    }
 }
 
 /// The tank's state, as `/dimstorage info` prints it for a tank block.
@@ -1102,15 +2076,36 @@ fn tank_readout(host: &mut dyn ServerHost, pos: [i32; 3]) -> String {
         let guard = core();
         guard.as_ref().and_then(|state| state.tanks.get(&frequency))
     };
+    let eject = {
+        let level = host.level(host.dimension());
+        level
+            .and_then(|level| our_tank_entity(&*host, level, pos))
+            .and_then(|entity| entity.data(&*host))
+            .is_some_and(|data| read_eject(&data))
+    };
+    let locked = {
+        let level = host.level(host.dimension());
+        level
+            .and_then(|level| our_tank_entity(&*host, level, pos))
+            .and_then(|entity| entity.data(&*host))
+            .is_some_and(|data| read_locked(&data))
+    };
+    let mut suffix = String::new();
+    if locked {
+        suffix.push_str(" [locked]");
+    }
+    if eject {
+        suffix.push_str(" [auto-eject on]");
+    }
     match tank {
         Some(fluid) => format!(
-            "DimStorage tank: {} ({} / {TANK_CAPACITY} mB of {})",
+            "DimStorage tank: {} ({} / {TANK_CAPACITY} mB of {}){suffix}",
             frequency.label(),
             fluid.amount,
             fluid.id
         ),
         None => format!(
-            "DimStorage tank: {} (0 / {TANK_CAPACITY} mB, empty)",
+            "DimStorage tank: {} (0 / {TANK_CAPACITY} mB, empty){suffix}",
             frequency.label()
         ),
     }
@@ -1168,6 +2163,19 @@ pub fn server_tick(host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
         return;
     }
     ensure_world(host);
+    // A tablet's remote menu opens at the tick's end (the item use cannot) and then mirrors
+    // its channel like a chest.
+    open_tablet_menus(host);
+    let open_menus: Vec<(u128, i32)> = {
+        let guard = core();
+        guard
+            .as_ref()
+            .map(|state| state.tablet_menus.keys().copied().collect())
+            .unwrap_or_default()
+    };
+    for (uuid, window) in open_menus {
+        sync_tablet_menu(host, uuid, window);
+    }
     let (due, world) = {
         let mut guard = core();
         let state = guard.get_or_insert_with(Core::default);
@@ -1183,6 +2191,322 @@ pub fn server_tick(host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
 /// The server is stopping: flush the store.
 pub fn server_stopping(_host: &mut dyn ServerHost, _event: &mut mod_api::ServerStoppingEvent) {
     close_world(true);
+}
+
+// ---------------------------------------------------------------------------
+// The tablet's remote menu
+// ---------------------------------------------------------------------------
+
+/// One open tablet menu: the channel it shows and the slots it last synced.
+struct TabletMenu {
+    frequency: Frequency,
+    snapshot: Vec<Option<StoredItem>>,
+}
+
+/// Whether `key` names an open tablet menu.
+fn tablet_menu_open(key: (u128, i32)) -> bool {
+    let guard = core();
+    guard
+        .as_ref()
+        .is_some_and(|state| state.tablet_menus.contains_key(&key))
+}
+
+/// The menu's own slots, in menu order (outer none unavailable).
+fn menu_slots(host: &dyn Host, menu: MenuRef) -> Vec<Option<ItemStack>> {
+    (0..SLOTS)
+        .map(|slot| menu.slot(host, slot).flatten())
+        .collect()
+}
+
+/// Open the queued tablet menus at the tick's end, when no player's state is swapped in.
+fn open_tablet_menus(host: &mut dyn ServerHost) {
+    let opens: Vec<(u128, Frequency)> = {
+        let mut guard = core();
+        let state = guard.get_or_insert_with(Core::default);
+        std::mem::take(&mut state.tablet_opens)
+    };
+    for (uuid, frequency) in opens {
+        let items = {
+            let guard = core();
+            let slots = guard
+                .as_ref()
+                .map_or_else(Vec::new, |state| state.store.slots(&frequency));
+            stacks(&*host, &slots)
+        };
+        let opened = host.open_menu(
+            uuid,
+            6,
+            Text::literal("Dimensional Tablet"),
+            items,
+            MenuReplace::CloseFirst,
+        );
+        let Ok(Some(window)) = opened else {
+            continue;
+        };
+        let Some(menu) = host.menu(uuid, window) else {
+            continue;
+        };
+        let current = menu_slots(&*host, menu);
+        let snapshot = stored_slots(&*host, &current);
+        let mut guard = core();
+        let state = guard.get_or_insert_with(Core::default);
+        state.tablet_menus.insert(
+            (uuid, window),
+            TabletMenu {
+                frequency,
+                snapshot,
+            },
+        );
+    }
+}
+
+/// Merge one open tablet menu with its channel: a click's move is committed to the store and a
+/// sibling chest's change is adopted into the menu, the same three-way merge a chest runs.
+fn sync_tablet_menu(host: &mut dyn ServerHost, uuid: u128, window: i32) {
+    let Some(menu) = host.menu(uuid, window) else {
+        return;
+    };
+    let current = menu_slots(&*host, menu);
+    let (frequency, snapshot) = {
+        let guard = core();
+        let Some(state) = guard.as_ref() else {
+            return;
+        };
+        let Some(entry) = state.tablet_menus.get(&(uuid, window)) else {
+            return;
+        };
+        (entry.frequency.clone(), entry.snapshot.clone())
+    };
+    let current_stored = stored_slots(&*host, &current);
+    let merged = {
+        let mut guard = core();
+        let state = guard.get_or_insert_with(Core::default);
+        let synced = sync(
+            &current_stored,
+            Some(snapshot.as_slice()),
+            &mut state.store,
+            &frequency,
+        );
+        if synced.store_changed {
+            state.dirty = true;
+        }
+        synced.items
+    };
+    if merged != current_stored {
+        let items = stacks(&*host, &merged);
+        let _ = host.menu_set_items(uuid, window, items);
+    }
+    let mut guard = core();
+    if let Some(state) = guard.as_mut()
+        && let Some(entry) = state.tablet_menus.get_mut(&(uuid, window))
+    {
+        entry.snapshot = merged;
+    }
+}
+
+/// The player's inventory index for a chest menu's player slot: the main inventory follows the
+/// menu's 54 own slots (indices 9..35) and the hotbar after it (0..8), as `ChestMenu` adds them.
+fn inventory_index(menu_slot: usize) -> i32 {
+    if menu_slot < 27 {
+        menu_slot as i32 + 9
+    } else {
+        (menu_slot - 27) as i32
+    }
+}
+
+/// What a place holds of `resource` when it is otherwise empty: a menu slot's own
+/// answer (its rules, the item's maximum) or the item's maximum elsewhere.
+fn slot_capacity(host: &mut dyn ServerHost, place: &ItemPlace, resource: &ItemResource) -> u32 {
+    match place {
+        ItemPlace::MenuSlot { menu, slot } => menu.slot_holds(&*host, *slot, resource.as_stack()),
+        _ => host.max_stack_size(resource.item()),
+    }
+    .unwrap_or(0)
+}
+
+/// What a place can still take of `resource`: the slot's capacity minus what it holds, and 0 for
+/// one holding another kind. The menu's slots are asked the game; the player's use the item's
+/// own maximum.
+fn place_room(host: &mut dyn ServerHost, place: &ItemPlace, resource: &ItemResource) -> u32 {
+    let held = place.stack(host);
+    if let Some(held) = &held
+        && !resource.matches(held)
+    {
+        return 0;
+    }
+    slot_capacity(host, place, resource).saturating_sub(held.map_or(0, |held| held.count()))
+}
+
+/// A click in a tablet menu: execute the planned move on the menu, the player's inventory and
+/// the cursor, then commit the menu to the store.
+pub fn menu_clicked(host: &mut dyn ServerHost, event: &mut mod_api::MenuClickedEvent) {
+    if event.mode != 0 && event.mode != 1 {
+        return;
+    }
+    if !tablet_menu_open((event.uuid, event.window)) {
+        return;
+    }
+    let Ok(slot) = usize::try_from(event.slot) else {
+        return;
+    };
+    if slot >= SLOTS + 36 {
+        return;
+    }
+    let Some(menu) = host.menu(event.uuid, event.window) else {
+        return;
+    };
+    let target_place = if slot < SLOTS {
+        ItemPlace::MenuSlot { menu, slot }
+    } else {
+        ItemPlace::PlayerSlot {
+            player: event.uuid,
+            slot: inventory_index(slot - SLOTS),
+        }
+    };
+    let carried = ItemPlace::PlayerCursor { menu }.stack(host);
+    let target = target_place.stack(host);
+    let same = match (&carried, &target) {
+        (Some(a), Some(b)) => a.item().id(&*host) == b.item().id(&*host),
+        _ => false,
+    };
+    let plan = plan_click(
+        event.mode == 1,
+        event.button == 1,
+        carried.is_some(),
+        target.is_some(),
+        same,
+    );
+    if plan == Click::None {
+        return;
+    }
+    let (uuid, window) = (event.uuid, event.window);
+    let _ = host.transaction(|host, tx| -> Result<(), ()> {
+        let Some(menu) = host.menu(uuid, window) else {
+            return Err(());
+        };
+        let cursor = ItemPlace::PlayerCursor { menu };
+        let target = if slot < SLOTS {
+            ItemPlace::MenuSlot { menu, slot }
+        } else {
+            ItemPlace::PlayerSlot {
+                player: uuid,
+                slot: inventory_index(slot - SLOTS),
+            }
+        };
+        match plan {
+            Click::Pickup | Click::Split => {
+                let Some(resource) = target.resource(host) else {
+                    return Ok(());
+                };
+                let have = target.amount(host);
+                let want = if plan == Click::Split {
+                    have.div_ceil(2)
+                } else {
+                    have
+                };
+                let took = target.extract(host, tx, &resource, want);
+                cursor.insert(host, tx, &resource, took);
+            }
+            Click::Place | Click::PlaceOne => {
+                let Some(resource) = cursor.resource(host) else {
+                    return Ok(());
+                };
+                let have = cursor.amount(host);
+                let room = place_room(host, &target, &resource);
+                let want = if plan == Click::PlaceOne { 1 } else { have }.min(room);
+                if want == 0 {
+                    return Ok(());
+                }
+                let took = target.insert(host, tx, &resource, want);
+                cursor.extract(host, tx, &resource, took);
+            }
+            Click::Swap => {
+                let Some(old) = target.stack(host) else {
+                    return Ok(());
+                };
+                let old_resource = ItemResource::of(&old);
+                let old_count = old.count();
+                let Some(resource) = cursor.resource(host) else {
+                    return Ok(());
+                };
+                let have = cursor.amount(host);
+                // The swap empties the slot before it fills it, so the carried stack is
+                // judged against the slot's own capacity, not the room beside the stack
+                // it replaces (`place_room` answers 0 for a different kind, which made
+                // every swap a silent no-op). What does not fit moves nothing.
+                let want = swap_moved(have, slot_capacity(host, &target, &resource));
+                if want == 0 {
+                    return Ok(());
+                }
+                target.extract(host, tx, &old_resource, old_count);
+                let took = target.insert(host, tx, &resource, want);
+                cursor.extract(host, tx, &resource, took);
+                let put = cursor.insert(host, tx, &old_resource, old_count);
+                if took != want || put != old_count {
+                    return Err(());
+                }
+            }
+            Click::QuickMove => {
+                let Some(stack) = target.stack(host) else {
+                    return Ok(());
+                };
+                let resource = ItemResource::of(&stack);
+                let count = stack.count();
+                let mut left = count;
+                if slot < SLOTS {
+                    // Out of the store into the player's inventory, vanilla's order.
+                    for index in (9..36).chain(0..9) {
+                        let place = ItemPlace::PlayerSlot {
+                            player: uuid,
+                            slot: index,
+                        };
+                        let room = place_room(host, &place, &resource);
+                        if room == 0 {
+                            continue;
+                        }
+                        let want = left.min(room);
+                        left -= place.insert(host, tx, &resource, want);
+                        if left == 0 {
+                            break;
+                        }
+                    }
+                } else {
+                    // Out of the inventory into the store's menu, topping up then empty slots.
+                    for index in 0..SLOTS {
+                        let place = ItemPlace::MenuSlot { menu, slot: index };
+                        let room = place_room(host, &place, &resource);
+                        if room == 0 {
+                            continue;
+                        }
+                        let want = left.min(room);
+                        left -= place.insert(host, tx, &resource, want);
+                        if left == 0 {
+                            break;
+                        }
+                    }
+                }
+                let moved = count - left;
+                if moved > 0 {
+                    target.extract(host, tx, &resource, moved);
+                }
+            }
+            Click::None => {}
+        }
+        Ok(())
+    });
+    sync_tablet_menu(host, event.uuid, event.window);
+}
+
+/// The tablet's remote menu closed: commit its last changes and forget it.
+pub fn menu_closed(host: &mut dyn ServerHost, event: &mod_api::MenuClosedEvent) {
+    if !tablet_menu_open((event.uuid, event.window)) {
+        return;
+    }
+    sync_tablet_menu(host, event.uuid, event.window);
+    let mut guard = core();
+    if let Some(state) = guard.as_mut() {
+        state.tablet_menus.remove(&(event.uuid, event.window));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1218,7 +2542,7 @@ fn commit_and_empty(host: &mut dyn ServerHost, pos: [i32; 3]) {
         let mut guard = core();
         let state = guard.get_or_insert_with(Core::default);
         let snapshot = state.snapshots.get(&uid).cloned();
-        if commit(&current, snapshot.as_deref(), &mut state.store, &frequency) {
+        if commit(&current, snapshot.as_deref(), &mut state.store, &frequency).changed {
             state.dirty = true;
         }
         state.snapshots.remove(&uid);
@@ -1281,10 +2605,30 @@ fn commit_tank(host: &mut dyn ServerHost, pos: [i32; 3]) {
 /// A player broke a chest or a tank: commit it, so the store keeps the contents
 /// and the block drops through its ordinary loot table without a second copy. A
 /// chest's slots are also emptied; a tank's fluid stays in the channel.
+///
+/// Upstream's `DimBlockBase.onDestroyedByPlayer` refuses the break when the
+/// frequency belongs to another player (creative excepted), so a refused break
+/// commits and empties nothing: the block, its block entity and its contents
+/// stay exactly as they were.
 pub fn break_block(host: &mut dyn ServerHost, event: &mut mod_api::BreakBlockEvent<'_>) -> Flow {
-    if is_chest(&*host, event.state) {
+    let chest = is_chest(&*host, event.state);
+    let tank = is_tank(&*host, event.state);
+    if !chest && !tank {
+        return Flow::Continue;
+    }
+    if let Some(frequency) = block_frequency(host, event.pos) {
+        let actor = host.players().acting_player();
+        let mine = actor.map(|player| owner_text(player.uuid()));
+        let creative = actor
+            .and_then(|player| player.is_creative(&*host))
+            .unwrap_or(false);
+        if !may_break(creative, mine.as_deref(), &frequency) {
+            return Flow::Cancel;
+        }
+    }
+    if chest {
         commit_and_empty(host, event.pos);
-    } else if is_tank(&*host, event.state) {
+    } else {
         commit_tank(host, event.pos);
     }
     Flow::Continue
@@ -1320,13 +2664,20 @@ pub fn explosion_detonate(
 // The commands
 // ---------------------------------------------------------------------------
 
-/// `/dimstorage channel <pos> <channel>`, `/dimstorage info <pos>`, `/dimstorage put <pos> <count>`
-/// and `/dimstorage take <pos> <slot> <count>`. The channel form queues the change for the chest's
-/// next tick, as the block entity is not in the world here. This is a port-owned fallback for the
-/// deferred frequency screen.
+/// `/dimstorage channel <pos> <channel>`, `/dimstorage own <pos>`, `/dimstorage info <pos>`,
+/// `/dimstorage put <pos> <count>`, `/dimstorage take <pos> <slot> <count>` and the tablet's
+/// `/dimstorage add|remove|list|removeAll`. The channel and own forms queue the change for the
+/// block's next tick, as the block entity is not in the world here. This is a port-owned fallback
+/// for the deferred frequency screen.
 pub fn run_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>) -> Flow {
     let invocation = event.command;
-    let literals: Vec<&str> = invocation.literals.iter().map(String::as_str).collect();
+    let mut literals: Vec<&str> = invocation.literals.iter().map(String::as_str).collect();
+    // Upstream registers `dimtablet` and redirects `dimstorage` to it; the pin has no redirect,
+    // so both roots are registered and the dispatch keys on the canonical one.
+    if let Some(root) = literals.first_mut() {
+        let folded = crate::runtime::canonical_root(root);
+        *root = folded;
+    }
     match literals.as_slice() {
         ["dimstorage", "channel"] => {
             let (Some(pos), Some(channel)) =
@@ -1339,23 +2690,131 @@ pub fn run_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>
                 say(host, "That chest is out of reach.");
                 return Flow::Cancel;
             }
-            if !chest_there(host, pos) && !tank_there(host, pos) {
+            let Some(frequency) = block_frequency(host, pos) else {
                 say(host, "No dimensional chest or tank there.");
                 return Flow::Cancel;
+            };
+            // A retune keeps the owner: another player's frequency is not ours to move.
+            if !may_manage(
+                event.source.permission().level() >= 2,
+                source_player(event.source)
+                    .map(|player| owner_text(player.uuid()))
+                    .as_deref(),
+                &frequency,
+            ) {
+                say(host, "That frequency belongs to another player.");
+                return Flow::Cancel;
             }
-            let frequency = Frequency::public(channel);
-            let dimension = host.dimension().to_owned();
-            {
-                let mut guard = core();
-                let state = guard.get_or_insert_with(Core::default);
-                state
-                    .pending
-                    .retain(|(dim, at, _)| !(dim == &dimension && *at == pos));
-                state.pending.push((dimension, pos, frequency.clone()));
-            }
+            let frequency = frequency.retuned(channel);
+            queue_frequency(host, pos, frequency.clone());
             say(
                 host,
                 &format!("DimStorage frequency: {}", frequency.label()),
+            );
+        }
+        ["dimstorage", "own"] => {
+            let Some(pos) = block_pos(invocation, "pos") else {
+                say(host, "Usage: /dimstorage own <x> <y> <z>");
+                return Flow::Cancel;
+            };
+            if !reach(host, event.source, pos) {
+                say(host, "That chest is out of reach.");
+                return Flow::Cancel;
+            }
+            let Some(player) = source_player(event.source) else {
+                say(host, "Only a player can own a frequency.");
+                return Flow::Cancel;
+            };
+            let Some(frequency) = block_frequency(host, pos) else {
+                say(host, "No dimensional chest or tank there.");
+                return Flow::Cancel;
+            };
+            let mine = owner_text(player.uuid());
+            if !may_manage(
+                event.source.permission().level() >= 2,
+                Some(mine.as_str()),
+                &frequency,
+            ) {
+                say(host, "That frequency belongs to another player.");
+                return Flow::Cancel;
+            }
+            let frequency = frequency.owned(Some(mine));
+            queue_frequency(host, pos, frequency.clone());
+            say(
+                host,
+                &format!("DimStorage frequency: {}", frequency.label()),
+            );
+        }
+        ["dimstorage", "eject"] => {
+            let Some(pos) = block_pos(invocation, "pos") else {
+                say(host, "Usage: /dimstorage eject <x> <y> <z>");
+                return Flow::Cancel;
+            };
+            if !reach(host, event.source, pos) {
+                say(host, "That tank is out of reach.");
+                return Flow::Cancel;
+            }
+            let Some(level) = host.level(host.dimension()) else {
+                return Flow::Cancel;
+            };
+            let Some(entity) = our_tank_entity(&*host, level, pos) else {
+                say(host, "No dimensional tank there.");
+                return Flow::Cancel;
+            };
+            let Some(data) = entity.data(&*host) else {
+                return Flow::Cancel;
+            };
+            let on = !read_eject(&data);
+            let mut patch = Compound::new();
+            patch.insert("auto_eject".into(), Tag::Byte(i8::from(on)));
+            let _ = entity.merge_data(host, patch);
+            say(
+                host,
+                &format!("DimStorage auto-eject: {}", if on { "on" } else { "off" }),
+            );
+        }
+        ["dimstorage", "lock"] => {
+            let Some(pos) = block_pos(invocation, "pos") else {
+                say(host, "Usage: /dimstorage lock <x> <y> <z>");
+                return Flow::Cancel;
+            };
+            if !reach(host, event.source, pos) {
+                say(host, "That tank is out of reach.");
+                return Flow::Cancel;
+            }
+            let Some(frequency) = tank_frequency(host, pos) else {
+                say(host, "No dimensional tank there.");
+                return Flow::Cancel;
+            };
+            // The screen's lock button belongs to whoever may open the screen:
+            // the frequency's owner, or an operator (as channel and own).
+            if !may_manage(
+                event.source.permission().level() >= 2,
+                source_player(event.source)
+                    .map(|player| owner_text(player.uuid()))
+                    .as_deref(),
+                &frequency,
+            ) {
+                say(host, "That frequency belongs to another player.");
+                return Flow::Cancel;
+            }
+            let Some(level) = host.level(host.dimension()) else {
+                return Flow::Cancel;
+            };
+            let Some(entity) = our_tank_entity(&*host, level, pos) else {
+                say(host, "No dimensional tank there.");
+                return Flow::Cancel;
+            };
+            let Some(data) = entity.data(&*host) else {
+                return Flow::Cancel;
+            };
+            let on = !read_locked(&data);
+            let mut patch = Compound::new();
+            patch.insert("locked".into(), Tag::Byte(i8::from(on)));
+            let _ = entity.merge_data(host, patch);
+            say(
+                host,
+                &format!("DimStorage lock: {}", if on { "on" } else { "off" }),
             );
         }
         ["dimstorage", "info"] => {
@@ -1366,6 +2825,17 @@ pub fn run_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>
             if !reach(host, event.source, pos) {
                 say(host, "That chest is out of reach.");
                 return Flow::Cancel;
+            }
+            // Upstream gates the whole menu -- every readout it serves included -- on
+            // canAccess: a public frequency is open to anyone, another player's only to its
+            // owner, with no operator exception. The same rule put/take apply below; the
+            // readout is not produced for a frequency that belongs to another player.
+            if let Some(frequency) = block_frequency(host, pos) {
+                let mine = source_player(event.source).map(|player| owner_text(player.uuid()));
+                if !may_manage(false, mine.as_deref(), &frequency) {
+                    say(host, "That frequency belongs to another player.");
+                    return Flow::Cancel;
+                }
             }
             let line = if tank_there(host, pos) {
                 tank_readout(host, pos)
@@ -1397,6 +2867,14 @@ pub fn run_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>
                 say(host, "Hold the stack to store.");
                 return Flow::Cancel;
             };
+            // Upstream's canAccess on the menu's transfer path, before the store or the hand is
+            // touched: a public frequency is open to anyone, another player's only to its owner
+            // (canAccess has no operator exception).
+            let mine = owner_text(player.uuid());
+            if !may_manage(false, Some(&mine), &frequency) {
+                say(host, "That frequency belongs to another player.");
+                return Flow::Cancel;
+            }
             let hand = ItemPlace::PlayerHand {
                 player: player.uuid(),
                 hand: Hand::Main,
@@ -1417,6 +2895,13 @@ pub fn run_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>
             // Deposit on a copy first, so the amount the hand really gives decides what the store
             // takes: a hand that gives less is deposited again for what it gave.
             let mut scratch = store_copy();
+            if !scratch.admits(&frequency) {
+                say(
+                    host,
+                    "This world already holds as many dimensional channels as it can.",
+                );
+                return Flow::Cancel;
+            }
             let left = scratch.deposit(&frequency, &stored.with_count(take), MAX_STACK);
             let moved = take - left;
             if moved == 0 {
@@ -1461,6 +2946,13 @@ pub fn run_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>
                 say(host, "No dimensional chest there.");
                 return Flow::Cancel;
             };
+            // Upstream's canAccess on the menu's transfer path (see put): the store is not even
+            // read for a frequency that belongs to another player.
+            let mine = source_player(event.source).map(|player| owner_text(player.uuid()));
+            if !may_manage(false, mine.as_deref(), &frequency) {
+                say(host, "That frequency belongs to another player.");
+                return Flow::Cancel;
+            }
             let stored = {
                 let guard = core();
                 guard
@@ -1528,10 +3020,65 @@ pub fn run_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>
             }
             say(host, &format!("Withdrew {give} x {}.", stored.id));
         }
+        ["dimstorage", "add"] | ["dimstorage", "remove"] => {
+            let add = literals[1] == "add";
+            // Upstream's DimCommands reads the main-hand item of the player who ran it.
+            let Some(player) = source_player(event.source) else {
+                say(host, "You must select a valid item");
+                return Flow::Cancel;
+            };
+            let hand = ItemPlace::PlayerHand {
+                player: player.uuid(),
+                hand: Hand::Main,
+            };
+            let Some(held) = hand.stack(host) else {
+                say(host, "You must select a valid item");
+                return Flow::Cancel;
+            };
+            let id = held.item().id(&*host);
+            let mut config = tablet_config(&*host);
+            let edited = if add {
+                config.add(&id)
+            } else {
+                config.remove(&id)
+            };
+            if !edited {
+                say(host, "You must select a valid item");
+                return Flow::Cancel;
+            }
+            if !write_tablet_config(host, &config) {
+                say(host, "The allow list could not be saved.");
+                return Flow::Cancel;
+            }
+            let reply = if add {
+                "Item added to the list"
+            } else {
+                "Item removed from the list"
+            };
+            say(host, reply);
+        }
+        ["dimstorage", "list"] => {
+            // Upstream's DimCommands list: the header, then one line per listed id.
+            let config = tablet_config(&*host);
+            say(host, "These are the items that the DimTablet will move:");
+            for id in &config.allow_list {
+                say(host, id);
+            }
+        }
+        ["dimstorage", "removeAll"] => {
+            // Upstream's DimCommands removeAll: the list is set empty and saved.
+            let mut config = tablet_config(&*host);
+            config.clear();
+            if !write_tablet_config(host, &config) {
+                say(host, "The allow list could not be saved.");
+                return Flow::Cancel;
+            }
+            say(host, "Removed all items from the list");
+        }
         _ => {
             say(
                 host,
-                "usage: /dimstorage channel <pos>|info <pos>|put <pos>|take <pos>",
+                "usage: /dimstorage channel <pos> <channel>|own <pos>|lock <pos>|info <pos>|eject <pos>|put <pos> <count>|take <pos> <slot> <count>|add|remove|list|removeAll",
             );
         }
     }
@@ -1582,6 +3129,21 @@ fn chest_frequency(host: &mut dyn ServerHost, pos: [i32; 3]) -> Option<Frequency
     let level = host.level(host.dimension())?;
     let entity = our_entity(&*host, level, pos)?;
     Some(read_frequency(&entity.data(&*host)?))
+}
+
+/// The frequency of the mod block at `pos`, chest or tank.
+fn block_frequency(host: &mut dyn ServerHost, pos: [i32; 3]) -> Option<Frequency> {
+    if chest_there(host, pos) {
+        chest_frequency(host, pos)
+    } else {
+        tank_frequency(host, pos)
+    }
+}
+
+/// The owner field's text for a player: the uuid as 32 hex digits, the same
+/// stable spelling the store files and the block entity carry (`<owner>,<channel>`).
+fn owner_text(uuid: u128) -> String {
+    format!("{uuid:032x}")
 }
 
 /// The `pos` block-position argument.
@@ -1859,5 +3421,18 @@ mod tests {
         let mut other = Store::new();
         settle(&mut other, &frequency, &planned, &diamond, 10, 40);
         assert_eq!(other.slots(&frequency)[0], Some(diamond.with_count(10)));
+    }
+
+    #[test]
+    fn the_frequency_component_is_registered_under_the_mods_id() {
+        let mut types: Vec<String> = Vec::new();
+        declare_component(&mut types);
+        assert_eq!(
+            types,
+            vec![
+                "dimstorage:frequency".to_owned(),
+                "dimstorage:frequency_tablet".to_owned()
+            ]
+        );
     }
 }
