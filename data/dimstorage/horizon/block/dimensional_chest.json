@@ -5,7 +5,8 @@
     "explosion_resistance": 3.5,
     "requires_tool": true,
     "map_color": 33,
-    "sounds": "minecraft:iron_block"
+    "sounds": "minecraft:iron_block",
+    "occludes": false
   },
   "item": true
 }
