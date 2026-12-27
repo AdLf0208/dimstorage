@@ -42,6 +42,40 @@ struct Mod;
 
 #[mod_api::horizon_mod]
 impl Hooks for Mod {
+    // Horizon Infinity, 2026-12-27. Hopper moves bypass the player click hook.
+    fn inventory_move_item(
+        &self,
+        host: &dyn mod_api::Host,
+        event: &mut mod_api::InventoryMoveItemEvent<'_>,
+    ) -> Flow {
+        support::guard_hopper(host, event)
+    }
+
+    // Horizon Infinity, 2026-12-27. Verify block menus before the engine moves stacks.
+    fn player_container_open(
+        &self,
+        _host: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerContainerOpenEvent<'_>,
+    ) {
+        support::remember_chest(event);
+    }
+
+    fn player_container_close(
+        &self,
+        _host: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerContainerCloseEvent<'_>,
+    ) {
+        support::forget_chest(event.player);
+    }
+
+    fn container_click(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::ContainerClickEvent<'_>,
+    ) -> Flow {
+        support::guard_chest(host, event)
+    }
+
     /// Declare what the game answers for the chest (`EntityBlock` plus the container capability): a
     /// block entity type with its Part, its first saved compound, and the 54-slot 9x6 container.
     /// The tank declares its block entity and its 16000 mB fluid capability beside it.

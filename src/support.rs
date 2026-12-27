@@ -705,6 +705,7 @@ struct Core {
     chest_shown: HashMap<u64, (Frequency, bool)>,
     /// Each chest's lid slide, by position, for the in-world renderer (upstream's
     /// `movablePartState`, stepped once per client tick from the `open` state).
+    viewers: HashMap<u128, (String, [i32; 3])>,
     chests: HashMap<[i32; 3], LidAnim>,
     /// Frequencies a chest must take from `/dimstorage channel`; the block entity is not in the
     /// world when the command runs.
@@ -732,6 +733,7 @@ impl Default for Core {
             snapshots: HashMap::new(),
             tank_shown: HashMap::new(),
             chest_shown: HashMap::new(),
+            viewers: HashMap::new(),
             chests: HashMap::new(),
             pending: Vec::new(),
             mirrors: BTreeMap::new(),
@@ -1236,6 +1238,7 @@ fn ensure_world(host: &mut dyn ServerHost) {
     }
     state.store = load_store(&dir);
     state.tanks = load_tanks(&dir);
+    state.viewers.clear();
     state.snapshots.clear();
     state.pending.clear();
     state.chests.clear();
@@ -1259,7 +1262,8 @@ fn close_world(save: bool) {
         state.world = None;
         state.store = Store::new();
         state.tanks = TankStore::new();
-        state.snapshots.clear();
+        state.viewers.clear();
+    state.snapshots.clear();
         state.pending.clear();
         state.tablet_opens.clear();
         state.tablet_menus.clear();
@@ -1462,8 +1466,8 @@ fn push_access(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) {
             // tick instead of being read against the store's empty answer.
             state.snapshots.remove(&uid);
         } else {
-            // This chest's new snapshot is what the store holds for it, after the delta.
-            state.snapshots.insert(uid, state.store.slots(&frequency));
+            // Horizon Infinity, 2026-12-27. A snapshot records physical slots.
+            state.snapshots.insert(uid, stored_slots(&*host, &current));
         }
         let limit = SYNC_MIRRORS_PER_ACCESS;
         state
@@ -1497,17 +1501,36 @@ fn push_access(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) {
         let Some(entity) = our_entity(&*host, level, at) else {
             continue;
         };
-        let _ = host.transaction(|host, tx| -> Result<(), ()> {
+        // Remote levels are readable but Horizon journals only the current
+        // dimension. Keep the old baseline until that chest ticks locally.
+        if dimension != host.dimension() {
+            continue;
+        }
+        let Some(data) = entity.data(&*host) else {
+            continue;
+        };
+        if read_frequency(&data) != frequency
+            || !matches!(data.get(&"uid".into()), Some(Tag::Long(id)) if *id as u64 == other)
+        {
+            continue;
+        }
+        let applied = host.transaction(|host, tx| -> Result<bool, ()> {
             for (slot, stack) in stacks.iter().enumerate() {
-                let _ = entity.set_item_slot(
-                    host,
-                    tx,
-                    u32::try_from(slot).unwrap_or(u32::MAX),
-                    stack.clone(),
-                );
+                let index = u32::try_from(slot).map_err(|_| ())?;
+                entity.set_item_slot(host, tx, index, stack.clone()).map_err(|_| ())?;
             }
-            Ok(())
-        });
+            let mut actual = Vec::with_capacity(stacks.len());
+            for index in 0..stacks.len() {
+                actual.push(entity.item_slot(host, index as u32).map_err(|_| ())?);
+            }
+            if stored_slots(&*host, &actual) != slots {
+                return Err(());
+            }
+            Ok(true)
+        }).unwrap_or(false);
+        if !applied {
+            continue;
+        }
         let mut guard = core();
         if let Some(state) = guard.as_mut() {
             state.snapshots.insert(other, slots.clone());
@@ -3581,6 +3604,13 @@ pub fn container_opened(
 /// for the deferred frequency screen.
 pub fn run_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>) -> Flow {
     let invocation = event.command;
+    // Horizon Infinity local integration. Pass other mods' commands to their owners.
+    if !matches!(
+        invocation.literals.first().map(String::as_str),
+        Some("dimstorage" | "dimtablet")
+    ) {
+        return Flow::Continue;
+    }
     let mut literals: Vec<&str> = invocation.literals.iter().map(String::as_str).collect();
     // Upstream registers `dimtablet` and redirects `dimstorage` to it; the pin has no redirect,
     // so both roots are registered and the dispatch keys on the canonical one.
@@ -4372,5 +4402,84 @@ mod tests {
                 "dimstorage:frequency_tablet".to_owned()
             ]
         );
+    }
+}
+
+// Horizon Infinity, 2026-12-27. Guard the interval before the destination ticks.
+pub fn remember_chest(event: &mod_api::PlayerContainerOpenEvent<'_>) {
+    let mut guard = core();
+    let state = guard.get_or_insert_with(Core::default);
+    state.viewers.remove(&event.player);
+    if event.menu == MENU && let Some(pos) = event.pos {
+        state.viewers.insert(event.player, (event.dimension.to_owned(), pos));
+    }
+}
+
+pub fn forget_chest(player: u128) {
+    if let Some(state) = core().as_mut() {
+        state.viewers.remove(&player);
+    }
+}
+
+pub fn guard_chest(host: &mut dyn ServerHost, event: &mod_api::ContainerClickEvent<'_>) -> Flow {
+    if event.window == 0 {
+        return Flow::Continue;
+    }
+    let opened = core().as_ref().and_then(|state| state.viewers.get(&event.player).cloned());
+    let Some((dimension, pos)) = opened else {
+        return Flow::Continue;
+    };
+    let Some(entity) = host.level(&dimension).and_then(|level| our_entity(&*host, level, pos)) else {
+        return Flow::Cancel;
+    };
+    check_slots(host, entity)
+}
+
+// Horizon Infinity, 2026-12-27. Check both ends before the hopper moves an item.
+// Ordinary containers need no shared-store read.
+pub fn guard_hopper(host: &dyn Host, event: &mod_api::InventoryMoveItemEvent<'_>) -> Flow {
+    let Some(level) = host.level(host.dimension()) else {
+        return Flow::Continue;
+    };
+    let Some(key) = host.block_key(BLOCK) else {
+        return Flow::Continue;
+    };
+    for pos in [event.source, event.destination] {
+        if level.block(host, pos) != Some(key) {
+            continue;
+        }
+        let Some(entity) = host.block_entity(level, pos) else {
+            return Flow::Cancel;
+        };
+        if matches!(check_slots(host, entity), Flow::Cancel) {
+            return Flow::Cancel;
+        }
+    }
+    Flow::Continue
+}
+
+fn check_slots(host: &dyn Host, entity: BlockEntityRef) -> Flow {
+    let Some(data) = entity.data(&*host) else {
+        return Flow::Cancel;
+    };
+    let frequency = read_frequency(&data);
+    let mut current = Vec::with_capacity(SLOTS);
+    for index in 0..SLOTS {
+        let Ok(slot) = entity.item_slot(host, index as u32) else {
+            return Flow::Cancel;
+        };
+        current.push(slot);
+    }
+    let seen = stored_slots(&*host, &current);
+    let Some(Tag::Long(uid)) = data.get(&"uid".into()) else {
+        return Flow::Cancel;
+    };
+    if core().as_ref().is_some_and(|state| {
+        state.snapshots.get(&(*uid as u64)) == Some(&seen)
+            && state.store.slots(&frequency) == seen
+    }) {
+        Flow::Continue
+    } else {
+        Flow::Cancel
     }
 }
